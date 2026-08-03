@@ -15,9 +15,11 @@
 #include "app_key_msg.h"
 #include "sys/app_sys.h"
 #include "event_mgr/app_event.h"
+#include "../player/app_player.h"
+#include "../wifi/app_net.h"
+#include "../wifi/multi_ssid/wifi_config.h"
 #include "../display/pwm_led/pwm_led.h"
-#include <wyoming/satellite.h>
-#include <yoc/mic.h>
+#include "../realtime/va_client.h"
 #define TAG "keymsg"
 
 #define MESSAGE_NUM 10
@@ -111,9 +113,9 @@ static void key_msg_proc_task(void *arg)
                 app_event_update(EVENT_PLAYER_CHANGE);
 #else
                 LOGD("zz", "center pressedd");
-                int32_t ret = wsat_wake_detection();
-                
-                if (!app_network_internet_is_connected() || ret == -WSAT_ERROR_SAT_DISCONNECTED) {
+                va_client_start_session();
+
+                if (!app_network_internet_is_connected() || !va_client_is_connected()) {
                     if (!app_network_internet_is_connected()) {
                         local_audio_play("wifi-is-disconnected.opus");
                     } else {

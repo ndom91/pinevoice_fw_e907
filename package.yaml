@@ -56,7 +56,6 @@ depends:
   - xport: v7.5.y
   - xutils: v7.5.y
   - multicore_driver: develop
-  - wyoming_c_satellite: develop
 
 ## 第三部分：板级信息
 # hw_info:                                 # 对 solution、board、chip 三个字段的改进，统称为 hw_info 字段
@@ -159,7 +158,7 @@ source_file:
   - app/src/event_mgr/*.c
   - app/src/display/pwm_led/*.c
   - app/src/factory/*.c
-  - app/src/wyoming/*.c
+  - app/src/realtime/*.c
   - app/src/improv/*.c
   # - app/src/bt/*.c
 
@@ -167,8 +166,8 @@ source_file:
 ## 第五部分：配置信息
 def_config:                              # 组件的可配置项
     __YOC__: 1  #cxvision
-    CONFIG_DEBUG: 1
-    CONFIG_DEBUG_MM: 1
+    # CONFIG_DEBUG: 1
+    # CONFIG_DEBUG_MM: 1
     CONFIG_SOFTWDT: 1
     CONFIG_BLOS_LOG_ENABLE: 1
     CONFIG_STDIO_USB: 1

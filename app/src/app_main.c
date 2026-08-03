@@ -15,7 +15,7 @@
 #include "wifi/app_net.h"
 #include "key_msg/app_key_msg.h"
 #include "event_mgr/app_event.h"
-#include "wyoming/wyoming.h"
+#include "realtime/va_client.h"
 #include "mbedtls/threading.h"
 #include "app_main.h"
 #include "version.h"
@@ -93,14 +93,15 @@ int smartspeaker_main(int argc, char *argv[])
 
     board_app_init();
 
+    volume2db2regval(70);
 
     if (app_sys_get_boot_reason() != BOOT_REASON_FACTORY_MODE) {
-        wyoming_init();
-        wyoming_start();
+        // Start voice assistant in a separate task to avoid blocking main thread
+        extern void va_client_delayed_init(void);
+        va_client_delayed_init();
     } else {
         printf("!FCT!READY\r\n");
     }
-    volume2db2regval(70);
 
 
     return 0;
