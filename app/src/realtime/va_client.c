@@ -26,6 +26,13 @@ static uint8_t mic_buffers[2][VA_MIC_CHUNK_BYTES];
 static uint8_t mic_buffer_index;
 static uint8_t mic_buffer_count;
 static bool mic_buffer_ready;
+// Last pong seen, used to notice a link that has gone quiet without the TCP
+// stack noticing. Zeroed on connect so a fresh socket starts with a clean slate.
+static long long last_pong_ms;
+// True while the keepalive task is itself releasing the socket. The release
+// makes librws fire socket_disconnected, which normally hands the socket to a
+// release task of its own — doing that here would release it twice.
+static bool self_releasing;
 
 static bool socket_connected_locked(void) {
     return socket != NULL && rws_socket_is_connected(socket) == rws_true;
@@ -121,12 +128,14 @@ static void playback_write(const uint8_t *data, uint32_t length) {
 static void socket_connected(rws_socket connected_socket) {
     aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
     socket = connected_socket;
+    last_pong_ms = aos_now_ms();
     aos_mutex_unlock(&lock);
 
     // Send start message IMMEDIATELY - server expects this before sending hello
     rws_socket_send_text(connected_socket, "{\"type\":\"start\"}");
 
-    LOGI(TAG, "Connected to Voice PE Realtime at %s:%d, sent start message", VA_WS_HOST, VA_WS_PORT);
+    LOGI(TAG, "Connected to Voice PE Realtime at %s:%d as '%s', sent start message",
+         VA_WS_HOST, VA_WS_PORT, VA_DEVICE_ID);
 }
 
 static void release_socket_task(void *argument) {
@@ -148,10 +157,17 @@ static void socket_disconnected(rws_socket disconnected_socket) {
     }
 
     aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
+    bool already_releasing = self_releasing;
     streaming = false;
     socket = NULL;
     aos_mutex_unlock(&lock);
     light_show_state_set(LIGHT_SHOW_SAT_CONN_PENDING);
+    if (already_releasing) {
+        // The keepalive task is inside rws_socket_disconnect_and_release for
+        // this very socket and will free it when that returns. Spawning the
+        // release task here as well would free it twice.
+        return;
+    }
     // librws calls this from its worker thread. Release from another task so it
     // can join only after this callback and its worker have returned.
     aos_task_new_ext(&task, "realtime_ws_free", release_socket_task,
@@ -186,19 +202,17 @@ static void socket_text(rws_socket unused, const char *text, const unsigned int 
     if (strstr(message, "\"type\":\"hello\"") != NULL) {
         LOGI(TAG, "Received hello from server, connection established");
         light_show_state_set(LIGHT_SHOW_READY);
-        // Send ping to keep connection alive
-        aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
-        if (socket != NULL) {
-            rws_socket_send_text(socket, "{\"type\":\"ping\"}");
-            LOGI(TAG, "Sent ping to keep connection alive");
-        }
-        aos_mutex_unlock(&lock);
+        // The periodic keepalive lives in keepalive_task; a single ping here
+        // kept nothing alive beyond the first few seconds.
         return;
     }
 
     // Handle pong response from server
     if (strstr(message, "\"type\":\"pong\"") != NULL) {
-        LOGI(TAG, "Received pong from server");
+        aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
+        last_pong_ms = aos_now_ms();
+        aos_mutex_unlock(&lock);
+        LOGD(TAG, "Received pong from server");
         return;
     }
 
@@ -286,6 +300,47 @@ static void reconnect_task(void *unused) {
     }
 }
 
+static void keepalive_task(void *unused) {
+    UNUSED(unused);
+
+    // An idle WebSocket carries no traffic between turns, so a link that has
+    // silently died (backend restart, NAT idle timeout, AP roam) looks
+    // identical to a healthy one until the next wake fails. Ping periodically
+    // and let the backend's pong prove the path is still there.
+    while (true) {
+        aos_msleep(VA_PING_INTERVAL_MS);
+
+        aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
+        if (!socket_connected_locked()) {
+            aos_mutex_unlock(&lock);
+            continue;
+        }
+        // Two intervals with no pong means the pings are going nowhere. Drop
+        // the socket so the reconnect loop can build a fresh one; without this
+        // the device sits on a dead link looking connected.
+        long long silent_ms = aos_now_ms() - last_pong_ms;
+        if (silent_ms > (VA_PING_INTERVAL_MS * 2)) {
+            rws_socket dead = socket;
+            socket = NULL;
+            streaming = false;
+            self_releasing = true;
+            aos_mutex_unlock(&lock);
+            LOGW(TAG, "No pong for %lld ms, dropping the socket to reconnect", silent_ms);
+            light_show_state_set(LIGHT_SHOW_SAT_CONN_PENDING);
+            // Blocks until librws has run its disconnect callback and joined
+            // its worker, so clearing the flag afterwards is safe.
+            rws_socket_disconnect_and_release(dead);
+            aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
+            self_releasing = false;
+            aos_mutex_unlock(&lock);
+            continue;
+        }
+
+        rws_socket_send_text(socket, "{\"type\":\"ping\"}");
+        aos_mutex_unlock(&lock);
+    }
+}
+
 static void mic_streamer_task(void *unused) {
     uint8_t data[VA_MIC_CHUNK_BYTES];
     UNUSED(unused);
@@ -364,6 +419,7 @@ void va_client_init(void) {
     LOGI(TAG, "Step 8: Creating streamer tasks");
     aos_task_new_ext(&task, "realtime_mic", mic_streamer_task, NULL, 4096, AOS_DEFAULT_APP_PRI);
     aos_task_new_ext(&task, "realtime_ws", reconnect_task, NULL, 6144, AOS_DEFAULT_APP_PRI);
+    aos_task_new_ext(&task, "realtime_ka", keepalive_task, NULL, 3072, AOS_DEFAULT_APP_PRI);
 
     // Start PCM data flow after tasks are created - this enables audio streaming to server
     // and tells C906 to start forwarding PCM data via SESSION_START_EVENT
