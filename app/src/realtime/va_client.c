@@ -134,8 +134,8 @@ static void socket_connected(rws_socket connected_socket) {
     // Send start message IMMEDIATELY - server expects this before sending hello
     rws_socket_send_text(connected_socket, "{\"type\":\"start\"}");
 
-    LOGI(TAG, "Connected to Voice PE Realtime at %s:%d as '%s', sent start message",
-         VA_WS_HOST, VA_WS_PORT, VA_DEVICE_ID);
+    LOGI(TAG, "Connected to Voice PE Realtime at %s:%d, sent start message",
+         VA_WS_HOST, VA_WS_PORT);
 }
 
 static void release_socket_task(void *argument) {

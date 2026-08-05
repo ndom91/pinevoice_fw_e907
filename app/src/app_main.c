@@ -93,15 +93,13 @@ int smartspeaker_main(int argc, char *argv[])
 
     board_app_init();
 
-    volume2db2regval(70);
-
     if (app_sys_get_boot_reason() != BOOT_REASON_FACTORY_MODE) {
-        // Start voice assistant in a separate task to avoid blocking main thread
-        extern void va_client_delayed_init(void);
-        va_client_delayed_init();
+        va_client_init();
     } else {
         printf("!FCT!READY\r\n");
     }
+
+    volume2db2regval(70);
 
 
     return 0;
