@@ -12,20 +12,36 @@
 #include "va_client.h"
 
 #define TAG "va_client"
-#define VA_MIC_CHUNK_BYTES (320 * 5)
+#define VA_MIC_FRAME_BYTES 320
+#define VA_MIC_FRAMES_PER_CHUNK 2
+#define VA_MIC_CHUNK_BYTES (VA_MIC_FRAME_BYTES * VA_MIC_FRAMES_PER_CHUNK)
+#define VA_MIC_QUEUE_CAPACITY 16
+#define VA_MIC_PREROLL_FRAMES 25
 #define VA_PLAYBACK_RATE 24000
 
 static rws_socket socket;
-static bool streaming;
+static volatile bool streaming;
 static nsfifo_t *playback_fifo;
 static player_t *player;
 static aos_mutex_t lock;
 static aos_mutex_t playback_lock;
+static aos_mutex_t mic_lock;
 static aos_sem_t mic_sem;
-static uint8_t mic_buffers[2][VA_MIC_CHUNK_BYTES];
-static uint8_t mic_buffer_index;
-static uint8_t mic_buffer_count;
-static bool mic_buffer_ready;
+static uint8_t mic_queue[VA_MIC_QUEUE_CAPACITY][VA_MIC_CHUNK_BYTES];
+static uint8_t mic_queue_head;
+static uint8_t mic_queue_tail;
+static uint8_t mic_queue_count;
+static uint8_t mic_live_chunk[VA_MIC_CHUNK_BYTES];
+static uint8_t mic_live_frames;
+static uint8_t mic_preroll[VA_MIC_PREROLL_FRAMES][VA_MIC_FRAME_BYTES];
+static uint8_t mic_preroll_index;
+static uint8_t mic_preroll_count;
+static uint32_t mic_captured_frames;
+static uint32_t mic_queued_chunks;
+static uint32_t mic_dropped_chunks;
+static uint32_t mic_sent_chunks;
+static uint32_t mic_send_failures;
+static long long mic_last_stats_ms;
 // Last pong seen, used to notice a link that has gone quiet without the TCP
 // stack noticing. Zeroed on connect so a fresh socket starts with a clean slate.
 static long long last_pong_ms;
@@ -36,6 +52,59 @@ static bool self_releasing;
 
 static bool socket_connected_locked(void) {
     return socket != NULL && rws_socket_is_connected(socket) == rws_true;
+}
+
+static void mic_queue_push_locked(const uint8_t *data) {
+    if (mic_queue_count == VA_MIC_QUEUE_CAPACITY) {
+        // Keep the newest speech when Wi-Fi stalls instead of letting latency grow.
+        mic_queue_head = (mic_queue_head + 1) % VA_MIC_QUEUE_CAPACITY;
+        mic_queue_count--;
+        mic_dropped_chunks++;
+    }
+    memcpy(mic_queue[mic_queue_tail], data, VA_MIC_CHUNK_BYTES);
+    mic_queue_tail = (mic_queue_tail + 1) % VA_MIC_QUEUE_CAPACITY;
+    mic_queue_count++;
+    mic_queued_chunks++;
+    aos_sem_signal(&mic_sem);
+}
+
+static bool mic_queue_pop(uint8_t *data) {
+    bool available = false;
+
+    aos_mutex_lock(&mic_lock, AOS_WAIT_FOREVER);
+    if (mic_queue_count > 0) {
+        memcpy(data, mic_queue[mic_queue_head], VA_MIC_CHUNK_BYTES);
+        mic_queue_head = (mic_queue_head + 1) % VA_MIC_QUEUE_CAPACITY;
+        mic_queue_count--;
+        available = true;
+    }
+    aos_mutex_unlock(&mic_lock);
+    return available;
+}
+
+static void mic_log_stats(bool force) {
+    uint32_t captured;
+    uint32_t queued;
+    uint32_t dropped;
+    uint32_t sent;
+    uint32_t failures;
+    long long now = aos_now_ms();
+
+    aos_mutex_lock(&mic_lock, AOS_WAIT_FOREVER);
+    if (!force && now - mic_last_stats_ms < 30000) {
+        aos_mutex_unlock(&mic_lock);
+        return;
+    }
+    mic_last_stats_ms = now;
+    captured = mic_captured_frames;
+    queued = mic_queued_chunks;
+    dropped = mic_dropped_chunks;
+    sent = mic_sent_chunks;
+    failures = mic_send_failures;
+    aos_mutex_unlock(&mic_lock);
+
+    LOGI(TAG, "Mic health: captured=%u queued=%u sent=%u dropped=%u failed=%u",
+         captured, queued, sent, dropped, failures);
 }
 
 static void playback_close(void) {
@@ -229,6 +298,7 @@ static void socket_text(rws_socket unused, const char *text, const unsigned int 
         aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
         streaming = false;
         aos_mutex_unlock(&lock);
+        mic_log_stats(true);
         playback_finish();
         if (!playback_active()) {
             light_show_state_set(LIGHT_SHOW_READY);
@@ -347,15 +417,9 @@ static void mic_streamer_task(void *unused) {
 
     while (true) {
         aos_sem_wait(&mic_sem, AOS_WAIT_FOREVER);
-        aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
-        if (mic_buffer_ready) {
-            uint8_t completed_buffer = mic_buffer_index ? 0 : 1;
-            memcpy(data, mic_buffers[completed_buffer], sizeof(data));
-            mic_buffer_ready = false;
-            aos_mutex_unlock(&lock);
+        if (mic_queue_pop(data)) {
             va_client_send_audio(data, sizeof(data));
-        } else {
-            aos_mutex_unlock(&lock);
+            mic_log_stats(false);
         }
     }
 }
@@ -366,22 +430,27 @@ static void mic_event(int source, mic_event_id_t event, void *data, int size) {
         va_client_start_session();
         return;
     }
-    if (event != MIC_EVENT_PCM_DATA || data == NULL || size != 320) {
+    if (event != MIC_EVENT_PCM_DATA || data == NULL || size != VA_MIC_FRAME_BYTES) {
         return;
     }
 
-    aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
-    memcpy(mic_buffers[mic_buffer_index] + (320 * mic_buffer_count), data, size);
-    mic_buffer_count++;
-    if (mic_buffer_count == 5) {
-        mic_buffer_count = 0;
-        if (!mic_buffer_ready) {
-            mic_buffer_index = mic_buffer_index ? 0 : 1;
-            mic_buffer_ready = true;
-            aos_sem_signal(&mic_sem);
+    aos_mutex_lock(&mic_lock, AOS_WAIT_FOREVER);
+    memcpy(mic_preroll[mic_preroll_index], data, VA_MIC_FRAME_BYTES);
+    mic_preroll_index = (mic_preroll_index + 1) % VA_MIC_PREROLL_FRAMES;
+    if (mic_preroll_count < VA_MIC_PREROLL_FRAMES) {
+        mic_preroll_count++;
+    }
+    mic_captured_frames++;
+
+    if (streaming) {
+        memcpy(mic_live_chunk + (mic_live_frames * VA_MIC_FRAME_BYTES), data, size);
+        mic_live_frames++;
+        if (mic_live_frames == VA_MIC_FRAMES_PER_CHUNK) {
+            mic_queue_push_locked(mic_live_chunk);
+            mic_live_frames = 0;
         }
     }
-    aos_mutex_unlock(&lock);
+    aos_mutex_unlock(&mic_lock);
 }
 
 void va_client_init(void) {
@@ -392,6 +461,7 @@ void va_client_init(void) {
     LOGI(TAG, "Step 1: Creating mutexes and semaphores");
     aos_mutex_new(&lock);
     aos_mutex_new(&playback_lock);
+    aos_mutex_new(&mic_lock);
     aos_sem_create(&mic_sem, 0, NULL);
 
     LOGI(TAG, "Step 2: Initializing player");
@@ -456,6 +526,11 @@ bool va_client_is_connected(void) {
 }
 
 void va_client_start_session(void) {
+    uint8_t preroll_chunk[VA_MIC_CHUNK_BYTES];
+    uint8_t frame;
+    uint8_t first;
+    uint8_t preroll_frames;
+
     aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
     if (!socket_connected_locked()) {
         aos_mutex_unlock(&lock);
@@ -464,8 +539,37 @@ void va_client_start_session(void) {
     }
 
     rws_socket_send_text(socket, "{\"type\":\"wake\"}");
-    streaming = true;
     aos_mutex_unlock(&lock);
+
+    // Wake-word detection completes after speech has already started. Replay a
+    // small, bounded pre-roll so the first word is not lost to that delay.
+    aos_mutex_lock(&mic_lock, AOS_WAIT_FOREVER);
+    mic_queue_head = 0;
+    mic_queue_tail = 0;
+    mic_queue_count = 0;
+    mic_live_frames = 0;
+    streaming = true;
+    mic_captured_frames = 0;
+    mic_queued_chunks = 0;
+    mic_dropped_chunks = 0;
+    mic_sent_chunks = 0;
+    mic_send_failures = 0;
+    mic_last_stats_ms = aos_now_ms();
+    preroll_frames = mic_preroll_count;
+    first = (mic_preroll_index + VA_MIC_PREROLL_FRAMES - mic_preroll_count)
+        % VA_MIC_PREROLL_FRAMES;
+    if (preroll_frames % VA_MIC_FRAMES_PER_CHUNK != 0) {
+        first = (first + 1) % VA_MIC_PREROLL_FRAMES;
+        preroll_frames--;
+    }
+    for (frame = 0; frame < preroll_frames; frame++) {
+        memcpy(preroll_chunk + ((frame % VA_MIC_FRAMES_PER_CHUNK) * VA_MIC_FRAME_BYTES),
+               mic_preroll[(first + frame) % VA_MIC_PREROLL_FRAMES], VA_MIC_FRAME_BYTES);
+        if (frame % VA_MIC_FRAMES_PER_CHUNK == VA_MIC_FRAMES_PER_CHUNK - 1) {
+            mic_queue_push_locked(preroll_chunk);
+        }
+    }
+    aos_mutex_unlock(&mic_lock);
     light_show_state_set(LIGHT_SHOW_LISTENING);
 }
 
@@ -481,6 +585,7 @@ void va_client_interrupt(void) {
 
 void va_client_send_audio(const uint8_t *data, uint32_t length) {
     bool send;
+    bool sent = false;
 
     aos_mutex_lock(&lock, AOS_WAIT_FOREVER);
     send = streaming && socket_connected_locked();
@@ -489,7 +594,17 @@ void va_client_send_audio(const uint8_t *data, uint32_t length) {
         return;
     }
 
-    rws_socket_send_bin_start(socket, (const char *)data, length);
-    rws_socket_send_bin_finish(socket, "", 0);
+    if (rws_socket_send_bin_start(socket, (const char *)data, length)
+            && rws_socket_send_bin_finish(socket, "", 0)) {
+        sent = true;
+    }
     aos_mutex_unlock(&lock);
+
+    aos_mutex_lock(&mic_lock, AOS_WAIT_FOREVER);
+    if (sent) {
+        mic_sent_chunks++;
+    } else {
+        mic_send_failures++;
+    }
+    aos_mutex_unlock(&mic_lock);
 }
