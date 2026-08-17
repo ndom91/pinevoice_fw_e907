@@ -84,6 +84,23 @@ static int cli_voice_proc(int argc, char **argv)
                    board_audio_in_get_gain(1),
                    board_audio_in_get_gain(2));
         }
+    } else if (strcmp(argv[1], "dgain") == 0) {
+        /* The mics are PDM, so the analog gain above does not reach them.
+           This is the codec's digital stage, which nothing sets at boot. */
+        if (argc == 4) {
+            int id   = atoi(argv[2]);
+            int gain = atoi(argv[3]);
+            if (board_audio_in_set_digital_gain(id, gain) == 0) {
+                printf("id=%d dgain=%ddb\r\n", id, gain);
+            } else {
+                printf("set dgain error or not support\r\n");
+            }
+        } else {
+            printf("dgain [%d, %d, %d]\r\n",
+                   board_audio_in_get_digital_gain(0),
+                   board_audio_in_get_digital_gain(1),
+                   board_audio_in_get_digital_gain(2));
+        }
 #endif
     } else {
         return -1;
