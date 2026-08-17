@@ -10,6 +10,7 @@
 #include "../wifi/app_net.h"
 #include "realtime_config.h"
 #include "va_client.h"
+#include "va_config.h"
 
 #define TAG "va_client"
 #define VA_MIC_FRAME_BYTES 320
@@ -204,7 +205,7 @@ static void socket_connected(rws_socket connected_socket) {
     rws_socket_send_text(connected_socket, "{\"type\":\"start\"}");
 
     LOGI(TAG, "Connected to Voice PE Realtime at %s:%d, sent start message",
-         VA_WS_HOST, VA_WS_PORT);
+         va_config_host(), va_config_port());
 }
 
 static void release_socket_task(void *argument) {
@@ -324,7 +325,11 @@ static void connect_socket(void) {
         return;
     }
 
-    LOGI(TAG, "Attempting WebSocket connection to %s:%d", VA_WS_HOST, VA_WS_PORT);
+    // Re-read KV each attempt so `kv set va_ws_host ...` takes effect on the
+    // next retry instead of waiting for a reboot.
+    va_config_reload();
+
+    LOGI(TAG, "Attempting WebSocket connection to %s:%d", va_config_host(), va_config_port());
 
     next_socket = rws_socket_create();
     if (next_socket == NULL) {
@@ -332,9 +337,9 @@ static void connect_socket(void) {
         return;
     }
     rws_socket_set_scheme(next_socket, VA_WS_SCHEME);
-    rws_socket_set_host(next_socket, VA_WS_HOST);
+    rws_socket_set_host(next_socket, va_config_host());
     rws_socket_set_path(next_socket, VA_WS_PATH);
-    rws_socket_set_port(next_socket, VA_WS_PORT);
+    rws_socket_set_port(next_socket, va_config_port());
     rws_socket_set_on_connected(next_socket, socket_connected);
     rws_socket_set_on_disconnected(next_socket, socket_disconnected);
     rws_socket_set_on_received_text(next_socket, socket_text);
